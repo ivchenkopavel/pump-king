@@ -1,30 +1,58 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useState } from 'react';
-import { db, removeExercise, removeTemplate, saveExercise, saveSettings, saveTemplate, useExerciseMap, useExercises, useSettings, useTemplates } from '../db';
+import {
+  db,
+  removeExercise,
+  removeTemplate,
+  saveExercise,
+  saveProgram,
+  saveSettings,
+  saveTemplate,
+  useActiveProgram,
+  useExerciseMap,
+  useExercises,
+  usePrograms,
+  useTemplates,
+} from '../db';
 import { ExercisePicker } from '../components/ExercisePicker';
 import { Empty, Icon, Sheet, Switch, go, toast } from '../components/ui';
 import { describeSets, phaseAt } from '../lib/cycle';
 import { fmtDate, fmtDuration, isoDate, uid, weekKey, WEEKDAYS } from '../lib/util';
-import type { Exercise, Phase, Settings, Template, TemplateExercise, TonnageMode } from '../types';
+import type { Exercise, Phase, Program as ProgramT, Template, TemplateExercise, TonnageMode } from '../types';
 
 export default function Program({ route }: { route: string[] }) {
   if (route[0] === 't' && route[1]) return <TemplateEditor id={route[1]} />;
   if (route[0] === 'exercises') return <Library />;
-  return <Overview />;
+  return <Overview selected={route[0] === 'p' ? route[1] : undefined} />;
 }
 
-function Overview() {
-  const settings = useSettings();
-  const templates = useTemplates();
+const phaseSummary = (p: Phase) =>
+  [
+    p.weeks ? `${p.weeks} wk` : 'Until you switch',
+    p.reps ? `${p.reps.min}–${p.reps.max} reps` : describeSets(p),
+    p.effort,
+    p.weightPct !== 100 ? `weights ${p.weightPct}%` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+function Overview({ selected }: { selected?: string }) {
+  const programs = usePrograms();
+  const active = useActiveProgram();
+  const program = programs?.find((p) => p.id === selected) ?? active ?? undefined;
+  const templates = useTemplates(program?.id ?? '-');
   const exMap = useExerciseMap();
   const [editPhase, setEditPhase] = useState<number | null>(null);
   const [restart, setRestart] = useState(false);
-  if (!settings || !templates || !exMap) return null;
-  const ps = phaseAt(settings);
+  const [editProgram, setEditProgram] = useState<ProgramT | null>(null);
+  if (!programs || active === undefined || !program || !templates || !exMap) return null;
+  const ps = phaseAt(program);
+  const isActive = active?.id === program.id;
 
   const newTemplate = async () => {
     const t: Template = {
       id: uid(),
+      programId: program.id,
       name: 'New workout',
       short: String.fromCharCode(65 + templates.length),
       focus: '',
@@ -37,40 +65,106 @@ function Overview() {
     go(`program/t/${t.id}`);
   };
 
+  const newProgram = () =>
+    setEditProgram({
+      id: uid(),
+      name: '',
+      order: programs.length,
+      phases: [{ id: uid(), name: 'Base', weeks: null, sets: { mode: 'delta', value: 0 }, weightPct: 100 }],
+      anchors: [{ phaseIdx: 0, date: weekKey(Date.now()) }],
+      loop: false,
+      updatedAt: 0,
+    });
+
   return (
     <div className="stack-lg">
       <div className="page-head">
         <h1>Program</h1>
+        <button className="btn sm ghost" onClick={newProgram}>
+          <Icon name="plus" size={16} /> Program
+        </button>
       </div>
+
+      {programs.length > 1 && (
+        <div className="chips" role="tablist" aria-label="Programs">
+          {programs.map((p) => (
+            <button
+              key={p.id}
+              role="tab"
+              aria-selected={p.id === program.id}
+              className={'chip' + (p.id === program.id ? ' on' : '')}
+              onClick={() => go(`program/p/${p.id}`)}
+            >
+              {p.id === active?.id && <i className="dot" style={{ background: 'var(--accent)' }} />}
+              {p.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <section className="card stack" style={{ gap: 10 }}>
+        <div className="row" style={{ alignItems: 'flex-start' }}>
+          <div className="grow">
+            <h2>{program.name}</h2>
+            {program.description && <div className="small muted" style={{ marginTop: 2 }}>{program.description}</div>}
+          </div>
+          <button className="icon-btn" aria-label="Program settings" onClick={() => setEditProgram(program)}>
+            <Icon name="edit" size={18} />
+          </button>
+        </div>
+        <div className="row wrap" style={{ gap: 6 }}>
+          {isActive ? <span className="pill accent">Active</span> : null}
+          {program.loop && <span className="pill">Repeats</span>}
+          {program.totalWeeks && (
+            <span className="pill">
+              Week {Math.min(ps.cycleWeek, program.totalWeeks)} of {program.totalWeeks}
+              {ps.finished ? ' · done' : ''}
+            </span>
+          )}
+        </div>
+        {!isActive && (
+          <button
+            className="btn primary block"
+            onClick={async () => {
+              await saveSettings({ activeProgramId: program.id });
+              toast(`Now training: ${program.name}`);
+            }}
+          >
+            Train this program
+          </button>
+        )}
+      </section>
 
       <section>
         <div className="section-title">
-          <h2>Cycle</h2>
+          <h2>{program.loop ? 'Wave' : 'Cycle'}</h2>
           <button className="btn sm ghost" onClick={() => setRestart(true)}>
             Restart…
           </button>
         </div>
         <div className="list">
-          {settings.phases.map((p, i) => {
+          {program.phases.map((p, i) => {
             const on = i === ps.phaseIdx;
             return (
               <div key={p.id} className="list-item" style={{ alignItems: 'flex-start' }}>
                 <span className="dot" style={{ marginTop: 7, background: on ? 'var(--accent)' : i < ps.phaseIdx ? 'var(--ink-3)' : 'var(--line)' }} />
                 <div className="grow">
                   <div style={{ fontWeight: 600 }}>
-                    {p.name} {on && <span className="pill accent" style={{ marginLeft: 6 }}>Now · wk {ps.weekInPhase}</span>}
+                    {p.name}{' '}
+                    {on && (
+                      <span className="pill accent" style={{ marginLeft: 6 }}>
+                        Now · wk {program.loop ? ps.cycleWeek : ps.weekInPhase}
+                      </span>
+                    )}
                   </div>
-                  <div className="xs faint">
-                    {p.weeks ? `${p.weeks} wk` : 'Until you switch'} · {describeSets(p)}
-                    {p.weightPct !== 100 ? ` · weights ${p.weightPct}%` : ''}
-                  </div>
+                  <div className="xs faint">{phaseSummary(p)}</div>
                   {on && ps.end && <div className="xs muted">Next phase from {fmtDate(ps.end)}</div>}
                 </div>
                 {!on && (
                   <button
                     className="btn sm"
                     onClick={async () => {
-                      await saveSettings({ anchors: [...settings.anchors, { phaseIdx: i, date: isoDate(new Date()) }] });
+                      await saveProgram({ ...program, anchors: [...program.anchors, { phaseIdx: i, date: isoDate(new Date()) }] });
                       toast(`${p.name} starts today`);
                     }}
                   >
@@ -85,8 +179,9 @@ function Overview() {
           })}
         </div>
         <div className="xs faint" style={{ margin: '8px 2px 0' }}>
-          Timed phases advance automatically. Open-ended ones (Loading, Stabilization) hold until you press Start on the next phase —
-          e.g. when signs of decline appear.
+          {program.loop
+            ? 'Phases advance weekly and start over after the last one. Autofill uses your last workout of the same phase.'
+            : 'Timed phases advance automatically. Open-ended ones hold until you press Start on the next phase — e.g. when signs of decline appear.'}
         </div>
       </section>
 
@@ -105,13 +200,14 @@ function Overview() {
                   <span className="faint">{t.short}</span> {t.name}
                 </div>
                 <div className="xs faint">
-                  {t.exercises.length} exercises · {t.exercises.reduce((a, e) => a + e.sets, 0)} sets at full level ·{' '}
+                  {t.exercises.length} exercises · {t.exercises.reduce((a, e) => a + e.sets, 0)} sets ·{' '}
                   {t.weekdays.map((d) => WEEKDAYS[d]).join(', ') || 'unscheduled'}
                 </div>
               </div>
               <Icon name="chevron" size={16} />
             </a>
           ))}
+          {!templates.length && <div className="list-item faint small">No workouts yet.</div>}
         </div>
       </section>
 
@@ -123,13 +219,68 @@ function Overview() {
         <Icon name="chevron" size={16} />
       </a>
 
-      {editPhase != null && <PhaseSheet settings={settings} idx={editPhase} onClose={() => setEditPhase(null)} />}
-      {restart && <RestartSheet settings={settings} onClose={() => setRestart(false)} />}
+      {editPhase != null && <PhaseSheet program={program} idx={editPhase} onClose={() => setEditPhase(null)} />}
+      {restart && <RestartSheet program={program} onClose={() => setRestart(false)} />}
+      {editProgram && <ProgramSheet program={editProgram} onClose={() => setEditProgram(null)} />}
     </div>
   );
 }
 
-function RestartSheet({ settings, onClose }: { settings: Settings; onClose: () => void }) {
+function ProgramSheet({ program, onClose }: { program: ProgramT; onClose: () => void }) {
+  const [p, setP] = useState(program);
+  const isNew = !program.name;
+  return (
+    <Sheet title={isNew ? 'New program' : 'Program settings'} onClose={onClose}>
+      <div className="stack">
+        <label className="field">
+          <span>Name</span>
+          <input className="input" value={p.name} onChange={(e) => setP({ ...p, name: e.target.value })} />
+        </label>
+        <label className="field">
+          <span>Description</span>
+          <textarea className="input" value={p.description ?? ''} onChange={(e) => setP({ ...p, description: e.target.value || undefined })} />
+        </label>
+        <label className="field">
+          <span>Planned length, weeks (empty = no end)</span>
+          <input
+            className="input"
+            type="number"
+            inputMode="numeric"
+            value={p.totalWeeks ?? ''}
+            onChange={(e) => setP({ ...p, totalWeeks: e.target.value ? Math.max(1, +e.target.value) : undefined })}
+          />
+        </label>
+        <div className="list-item" style={{ padding: 0 }}>
+          <div className="grow">
+            <div className="small" style={{ fontWeight: 550 }}>Repeat phases</div>
+            <div className="xs faint">Start over after the last phase (wave periodization)</div>
+          </div>
+          <Switch label="Repeat phases" checked={p.loop} onChange={(v) => setP({ ...p, loop: v })} />
+        </div>
+        <div className="list-item" style={{ padding: 0 }}>
+          <div className="grow">
+            <div className="small" style={{ fontWeight: 550 }}>Autofill by phase</div>
+            <div className="xs faint">Weights from your last workout of the same phase</div>
+          </div>
+          <Switch label="Autofill by phase" checked={!!p.wave} onChange={(v) => setP({ ...p, wave: v || undefined })} />
+        </div>
+        <button
+          className="btn primary block"
+          disabled={!p.name.trim()}
+          onClick={async () => {
+            await saveProgram({ ...p, name: p.name.trim() });
+            if (isNew) go(`program/p/${p.id}`);
+            onClose();
+          }}
+        >
+          Save
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
+function RestartSheet({ program, onClose }: { program: ProgramT; onClose: () => void }) {
   const [date, setDate] = useState(weekKey(Date.now()));
   const [phase, setPhase] = useState(0);
   return (
@@ -143,7 +294,7 @@ function RestartSheet({ settings, onClose }: { settings: Settings; onClose: () =
         <label className="field">
           <span>From phase</span>
           <select className="input" value={phase} onChange={(e) => setPhase(+e.target.value)}>
-            {settings.phases.map((p, i) => (
+            {program.phases.map((p, i) => (
               <option key={p.id} value={i}>
                 {p.name}
               </option>
@@ -153,7 +304,7 @@ function RestartSheet({ settings, onClose }: { settings: Settings; onClose: () =
         <button
           className="btn primary block"
           onClick={async () => {
-            await saveSettings({ anchors: [{ phaseIdx: phase, date }] });
+            await saveProgram({ ...program, anchors: [{ phaseIdx: phase, date }] });
             onClose();
           }}
         >
@@ -164,22 +315,28 @@ function RestartSheet({ settings, onClose }: { settings: Settings; onClose: () =
   );
 }
 
-function PhaseSheet({ settings, idx, onClose }: { settings: Settings; idx: number; onClose: () => void }) {
-  const [p, setP] = useState<Phase>(settings.phases[idx]);
+function PhaseSheet({ program, idx, onClose }: { program: ProgramT; idx: number; onClose: () => void }) {
+  const [p, setP] = useState<Phase>(program.phases[idx]);
   const [pattern, setPattern] = useState(p.sets.mode === 'pattern' ? p.sets.values.join(';') : '4;5;4;5;5;4');
   const save = async () => {
-    const phases = [...settings.phases];
+    const phases = [...program.phases];
     const sets =
       p.sets.mode === 'pattern'
         ? { mode: 'pattern' as const, values: pattern.split(/[;, ]+/).map(Number).filter((n) => n > 0) }
         : p.sets;
-    phases[idx] = { ...p, sets };
-    await saveSettings({ phases });
+    const reps = p.reps && p.reps.min > 0 ? { min: p.reps.min, max: Math.max(p.reps.min, p.reps.max) } : undefined;
+    phases[idx] = { ...p, sets, reps };
+    await saveProgram({ ...program, phases });
     onClose();
   };
   const val = p.sets.mode === 'pattern' ? 0 : p.sets.value;
+  const setReps = (k: 'min' | 'max', v: string) => {
+    const n = Math.max(0, Math.round(+v || 0));
+    const cur = p.reps ?? { min: 0, max: 0 };
+    setP({ ...p, reps: n || (k === 'min' ? cur.max : cur.min) ? { ...cur, [k]: n } : undefined });
+  };
   return (
-    <Sheet title={`Edit ${settings.phases[idx].name}`} onClose={onClose}>
+    <Sheet title={`Edit ${program.phases[idx].name}`} onClose={onClose}>
       <div className="stack">
         <label className="field">
           <span>Name</span>
@@ -201,6 +358,20 @@ function PhaseSheet({ settings, idx, onClose }: { settings: Settings; idx: numbe
             <input className="input" type="number" inputMode="decimal" value={p.weightPct} onChange={(e) => setP({ ...p, weightPct: +e.target.value || 100 })} />
           </label>
         </div>
+        <div className="grid-2">
+          <label className="field">
+            <span>Reps min (all exercises)</span>
+            <input className="input" type="number" inputMode="numeric" placeholder="per exercise" value={p.reps?.min || ''} onChange={(e) => setReps('min', e.target.value)} />
+          </label>
+          <label className="field">
+            <span>Reps max</span>
+            <input className="input" type="number" inputMode="numeric" placeholder="per exercise" value={p.reps?.max || ''} onChange={(e) => setReps('max', e.target.value)} />
+          </label>
+        </div>
+        <label className="field">
+          <span>Effort</span>
+          <input className="input" placeholder="e.g. 1–2 reps in reserve, to failure" value={p.effort ?? ''} onChange={(e) => setP({ ...p, effort: e.target.value || undefined })} />
+        </label>
         <label className="field">
           <span>Sets rule</span>
           <select
@@ -265,7 +436,7 @@ function TemplateEditor({ id }: { id: string }) {
   return (
     <div className="stack-lg">
       <div>
-        <button className="icon-btn" onClick={() => go('program')} aria-label="Back" style={{ marginLeft: -10 }}>
+        <button className="icon-btn" onClick={() => go(`program/p/${t.programId ?? 'goncharov'}`)} aria-label="Back" style={{ marginLeft: -10 }}>
           <Icon name="back" />
         </button>
       </div>
@@ -300,7 +471,7 @@ function TemplateEditor({ id }: { id: string }) {
       <section>
         <div className="section-title">
           <h2>Exercises</h2>
-          <span className="xs faint">sets at the full 5-set level</span>
+          {(t.programId ?? 'goncharov') === 'goncharov' && <span className="xs faint">sets at the full 5-set level</span>}
         </div>
         <div className="list drag-list">
           {t.exercises.map((te, i) => (
@@ -313,6 +484,12 @@ function TemplateEditor({ id }: { id: string }) {
                   {te.sets} × {te.isMax ? 'max' : te.repsMin === te.repsMax ? te.repsMax : `${te.repsMin}–${te.repsMax}`} · rest {fmtDuration(te.restSec * 1000)}
                   {te.alternatives.length ? ` · ${te.alternatives.length} alt.` : ''}
                 </div>
+                {te.variants &&
+                  [...new Set(Object.values(te.variants))].map((v) => (
+                    <div key={v} className="xs muted">
+                      ↺ {exMap.get(v)?.name} in {Object.keys(te.variants!).filter((k) => te.variants![k] === v).map((k) => k[0].toUpperCase() + k.slice(1)).join(', ')} weeks
+                    </div>
+                  ))}
               </button>
               <button className="icon-btn" aria-label="Move up" disabled={i === 0} onClick={() => move(i, -1)}>
                 <Icon name="up" size={18} />

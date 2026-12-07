@@ -18,6 +18,8 @@ export interface Exercise extends Synced {
   /** Weight increment for the +/− stepper, kg. */
   step: number;
   notes?: string;
+  /** 'min' = cardio logged in minutes (no weight). Default: reps. */
+  unit?: 'reps' | 'min';
 }
 
 export interface TemplateExercise {
@@ -32,9 +34,13 @@ export interface TemplateExercise {
   restSec: number;
   note?: string;
   alternatives: string[];
+  /** Per-phase exercise substitutes: phaseId → exerciseId (e.g. barbell instead of dumbbells in week 2). */
+  variants?: Record<string, string>;
 }
 
 export interface Template extends Synced {
+  /** Program this workout belongs to. Missing on legacy records → the Goncharov program. */
+  programId?: string;
   name: string;
   short: string; // "I/III"
   focus: string;
@@ -70,6 +76,7 @@ export interface WorkoutExercise {
 }
 
 export interface Workout extends Synced {
+  programId?: string;
   templateId?: string;
   name: string;
   startedAt: number;
@@ -96,6 +103,10 @@ export interface Phase {
   /** Weight suggestion factor, % of last working weight. */
   weightPct: number;
   hint?: string;
+  /** Rep range for every exercise in this phase (wave periodization). Omit to use each exercise's own. */
+  reps?: { min: number; max: number };
+  /** Effort instruction shown while training, e.g. "1–2 reps in reserve", "to failure". */
+  effort?: string;
 }
 
 export interface CycleAnchor {
@@ -103,12 +114,28 @@ export interface CycleAnchor {
   date: string; // yyyy-mm-dd (Monday-aligned week start not required)
 }
 
+export interface Program extends Synced {
+  name: string;
+  description?: string;
+  order: number;
+  phases: Phase[];
+  anchors: CycleAnchor[];
+  /** After the last timed phase, start again from the first (wave periodization). */
+  loop: boolean;
+  /** Planned length in weeks; after it the program shows as complete. */
+  totalWeeks?: number;
+  /** Autofill prefers the last workout of the same phase (e.g. last Light week). */
+  wave?: boolean;
+}
+
 export interface Settings {
   id: 'settings';
   updatedAt: number;
   bodyweight: number;
-  phases: Phase[];
-  anchors: CycleAnchor[];
+  activeProgramId?: string;
+  /** Legacy (v1): cycle lived in settings. Migrated into the Goncharov program. */
+  phases?: Phase[];
+  anchors?: CycleAnchor[];
   autoRestTimer: boolean;
 }
 

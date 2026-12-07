@@ -1,5 +1,5 @@
 import { db, getSync, onLocalChange, setSync } from '../db';
-import type { Exercise, Settings, Synced, Template, Workout } from '../types';
+import type { Exercise, Program, Settings, Synced, Template, Workout } from '../types';
 
 /**
  * Device sync through a private GitHub Gist.
@@ -20,19 +20,25 @@ export interface Snapshot {
   templates: Template[];
   workouts: Workout[];
   settings: Settings[];
+  programs: Program[];
 }
 
 export async function snapshot(): Promise<Snapshot> {
-  const [exercises, templates, workouts, settings] = await Promise.all([
+  const [exercises, templates, workouts, settings, programs] = await Promise.all([
     db.exercises.toArray(),
     db.templates.toArray(),
     db.workouts.toArray(),
     db.settings.toArray(),
+    db.programs.toArray(),
   ]);
-  return { app: 'pump-king', version: 1, exportedAt: Date.now(), exercises, templates, workouts, settings };
+  return { app: 'pump-king', version: 1, exportedAt: Date.now(), exercises, templates, workouts, settings, programs };
 }
 
-/** Merge two record lists by id: newer updatedAt wins. Returns merged list + which ids changed locally. */
+/**
+ * Merge two record lists by id: newer updatedAt wins. On a tie with different content
+ * (e.g. both devices seeded the same record) the remote copy wins, so every device
+ * converges on whatever reached the gist first. Returns merged list + what changed locally.
+ */
 export function mergeRecords<T extends Synced | Settings>(local: T[], remote: T[]) {
   const byId = new Map<string, T>(local.map((r) => [r.id, r]));
   const toLocal: T[] = [];
@@ -41,7 +47,7 @@ export function mergeRecords<T extends Synced | Settings>(local: T[], remote: T[
   for (const r of remote) {
     remoteIds.add(r.id);
     const l = byId.get(r.id);
-    if (!l || r.updatedAt > l.updatedAt) {
+    if (!l || r.updatedAt > l.updatedAt || (r.updatedAt === l.updatedAt && JSON.stringify(r) !== JSON.stringify(l))) {
       byId.set(r.id, r);
       toLocal.push(r);
     } else if (l.updatedAt > r.updatedAt) remoteNeedsUpdate = true;
@@ -57,11 +63,13 @@ export async function applySnapshot(remote: Partial<Snapshot>) {
   const tp = mergeRecords(local.templates, remote.templates ?? []);
   const wk = mergeRecords(local.workouts, remote.workouts ?? []);
   const st = mergeRecords(local.settings, remote.settings ?? []);
-  await db.transaction('rw', [db.exercises, db.templates, db.workouts, db.settings], async () => {
+  const pr = mergeRecords(local.programs, remote.programs ?? []);
+  await db.transaction('rw', [db.exercises, db.templates, db.workouts, db.settings, db.programs], async () => {
     if (ex.toLocal.length) await db.exercises.bulkPut(ex.toLocal);
     if (tp.toLocal.length) await db.templates.bulkPut(tp.toLocal);
     if (wk.toLocal.length) await db.workouts.bulkPut(wk.toLocal);
     if (st.toLocal.length) await db.settings.bulkPut(st.toLocal);
+    if (pr.toLocal.length) await db.programs.bulkPut(pr.toLocal);
   });
   const merged: Snapshot = {
     app: 'pump-king',
@@ -71,9 +79,11 @@ export async function applySnapshot(remote: Partial<Snapshot>) {
     templates: tp.merged,
     workouts: wk.merged,
     settings: st.merged,
+    programs: pr.merged,
   };
-  const pulled = ex.toLocal.length + tp.toLocal.length + wk.toLocal.length + st.toLocal.length;
-  const dirty = ex.remoteNeedsUpdate || tp.remoteNeedsUpdate || wk.remoteNeedsUpdate || st.remoteNeedsUpdate;
+  const all = [ex, tp, wk, st, pr];
+  const pulled = all.reduce((a, m) => a + m.toLocal.length, 0);
+  const dirty = all.some((m) => m.remoteNeedsUpdate);
   return { merged, pulled, dirty };
 }
 

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useExerciseMap, useTemplates, useWorkouts } from '../db';
+import { programOf, useActiveProgram, useExerciseMap, useTemplates, useWorkouts } from '../db';
 import { BarChart, GroupedHBars, LineChart, SERIES } from '../components/charts';
 import { Delta, Empty, Segmented, go } from '../components/ui';
 import { LEVELS, levelFor, weeklyMetrics, workoutMetrics, type ExMap } from '../lib/metrics';
@@ -42,14 +42,19 @@ export default function Stats({ view, ids }: { view?: string; ids?: string }) {
   );
 }
 
+/** Color = the workout's slot within its own program (fixed order), gray for unknown/free workouts. */
 const templateColor = (templates: Template[], id?: string) => {
-  const i = templates.findIndex((t) => t.id === id);
+  const t = templates.find((x) => x.id === id);
+  if (!t) return 'var(--ink-3)';
+  const i = templates.filter((x) => programOf(x) === programOf(t)).indexOf(t);
   return i >= 0 && i < SERIES.length ? SERIES[i] : 'var(--ink-3)';
 };
 
 // ---------------- Overview ----------------
 function Overview({ workouts, exMap, templates }: { workouts: Workout[]; exMap: ExMap; templates: Template[] }) {
   const [table, setTable] = useState(false);
+  const active = useActiveProgram();
+  const legend = templates.filter((t) => programOf(t) === (active?.id ?? programOf(templates[0] ?? {})));
   const weeks = useMemo(() => weeklyMetrics(workouts, exMap), [workouts, exMap]);
   const now = new Date();
   const cur = weeks.find((w) => w.week === weekKey(now));
@@ -211,7 +216,7 @@ function Overview({ workouts, exMap, templates }: { workouts: Workout[]; exMap: 
           })}
         />
         <div className="legend">
-          {templates.slice(0, SERIES.length).map((t, i) => (
+          {legend.slice(0, SERIES.length).map((t, i) => (
             <span key={t.id}>
               <i className="dot" style={{ background: SERIES[i] }} />
               {t.short} {t.name}

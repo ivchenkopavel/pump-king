@@ -1,8 +1,8 @@
 import Dexie, { type Table } from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useMemo } from 'react';
-import type { Exercise, Settings, SyncConfig, Template, Workout } from './types';
-import { seedSettings, seedTemplates, SEED_EXERCISES } from './seed';
+import type { Exercise, Program, Settings, SyncConfig, Template, Workout } from './types';
+import { goncharovProgram, pushPullProgram, seedPushPullTemplates, seedSettings, seedTemplates, SEED_EXERCISES } from './seed';
 import type { ExMap } from './lib/metrics';
 
 class PumpKingDB extends Dexie {
@@ -10,6 +10,7 @@ class PumpKingDB extends Dexie {
   templates!: Table<Template, string>;
   workouts!: Table<Workout, string>;
   settings!: Table<Settings, string>;
+  programs!: Table<Program, string>;
   /** Device-local key/value (sync credentials). Never synced. */
   local!: Table<{ key: string; value: unknown }, string>;
 
@@ -22,12 +23,28 @@ class PumpKingDB extends Dexie {
       settings: 'id',
       local: 'key',
     });
+    // v2: several programs, each with its own cycle. Moves the v1 cycle (settings.phases/anchors)
+    // into the Goncharov program and adds the Push / Pull wave program as the active one.
+    this.version(2)
+      .stores({ programs: 'id, order, updatedAt' })
+      .upgrade(async (tx) => {
+        const s = (await tx.table('settings').get('settings')) as Settings | undefined;
+        await tx.table('programs').bulkPut([
+          goncharovProgram(s?.updatedAt ?? 0, s?.phases ?? undefined, s?.anchors ?? undefined),
+          pushPullProgram(0),
+        ]);
+        const haveEx = new Set((await tx.table('exercises').toCollection().primaryKeys()) as string[]);
+        await tx.table('exercises').bulkAdd(SEED_EXERCISES.filter((e) => !haveEx.has(e.id)).map((e) => ({ ...e, updatedAt: 0 })));
+        const haveTpl = new Set((await tx.table('templates').toCollection().primaryKeys()) as string[]);
+        await tx.table('templates').bulkAdd(seedPushPullTemplates(0).filter((t) => !haveTpl.has(t.id)));
+        if (s) await tx.table('settings').put({ ...s, activeProgramId: 'push-pull', updatedAt: Date.now() });
+      });
     this.on('populate', (tx) => {
-      const now = Date.now();
-      tx.table('exercises').bulkAdd(SEED_EXERCISES.map((e) => ({ ...e, updatedAt: 0 })));
-      tx.table('templates').bulkAdd(seedTemplates(0));
       // Seed with updatedAt 0 so any synced copy from another device wins.
-      tx.table('settings').add({ ...seedSettings(now), updatedAt: 0 });
+      tx.table('exercises').bulkAdd(SEED_EXERCISES.map((e) => ({ ...e, updatedAt: 0 })));
+      tx.table('templates').bulkAdd([...seedTemplates(0), ...seedPushPullTemplates(0)]);
+      tx.table('programs').bulkAdd([pushPullProgram(0), goncharovProgram(0)]);
+      tx.table('settings').add(seedSettings(0));
     });
   }
 }
@@ -66,6 +83,10 @@ export async function saveTemplate(t: Template) {
 }
 export async function saveExercise(e: Exercise) {
   await db.exercises.put({ ...e, updatedAt: Date.now() });
+  touch();
+}
+export async function saveProgram(p: Program) {
+  await db.programs.put({ ...p, updatedAt: Date.now() });
   touch();
 }
 export async function saveSettings(patch: Partial<Settings>) {
@@ -110,8 +131,28 @@ export function useExerciseMap(): ExMap | undefined {
   return useMemo(() => (all ? new Map(all.map((e) => [e.id, e])) : undefined), [all]);
 }
 
-export function useTemplates() {
-  return useLiveQuery(async () => alive(await db.templates.orderBy('order').toArray()));
+/** Legacy templates (v1) have no programId: they belong to the Goncharov program. */
+export const programOf = (t: Pick<Template, 'programId'>) => t.programId ?? 'goncharov';
+
+/** Workout templates, optionally only one program's. */
+export function useTemplates(programId?: string) {
+  return useLiveQuery(
+    async () => alive(await db.templates.orderBy('order').toArray()).filter((t) => !programId || programOf(t) === programId),
+    [programId],
+  );
+}
+
+export function usePrograms() {
+  return useLiveQuery(async () => alive(await db.programs.orderBy('order').toArray()));
+}
+
+/** The program you're currently training (falls back to the first one). */
+export function useActiveProgram() {
+  return useLiveQuery(async () => {
+    const [s, programs] = await Promise.all([db.settings.get('settings'), db.programs.orderBy('order').toArray()]);
+    const list = alive(programs);
+    return list.find((p) => p.id === s?.activeProgramId) ?? list[0] ?? null;
+  });
 }
 
 /** Finished workouts, newest first. */

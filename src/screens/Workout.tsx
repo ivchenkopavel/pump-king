@@ -1,9 +1,9 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useRef, useState } from 'react';
-import { db, mutateWorkout, removeWorkout, useExerciseMap, useSettings, useTemplates, useWorkouts } from '../db';
+import { db, mutateWorkout, programOf, removeWorkout, useActiveProgram, useSettings, useExerciseMap, usePrograms, useTemplates, useWorkouts } from '../db';
 import { ExercisePicker } from '../components/ExercisePicker';
 import { Icon, Sheet, Stepper, go, toast } from '../components/ui';
-import { phaseAt } from '../lib/cycle';
+import { phaseAt, repsLabel } from '../lib/cycle';
 import { exerciseMetrics, workoutMetrics } from '../lib/metrics';
 import { lastPerformance, newWorkoutExercise, propagate, swapExercise } from '../lib/workout';
 import { fmtDate, fmtDuration, num, tons, uid } from '../lib/util';
@@ -67,6 +67,8 @@ export default function WorkoutScreen({ id }: { id: string }) {
   const exMap = useExerciseMap();
   const history = useWorkouts();
   const settings = useSettings();
+  const programs = usePrograms();
+  const activeProgram = useActiveProgram();
   const templates = useTemplates();
   const [picker, setPicker] = useState<{ mode: 'swap'; idx: number } | { mode: 'add' } | null>(null);
   const [menu, setMenu] = useState<number | null>(null);
@@ -84,7 +86,7 @@ export default function WorkoutScreen({ id }: { id: string }) {
     return () => clearInterval(t);
   }, [w]);
 
-  if (w === undefined || !exMap || !history || !settings || !templates) return null;
+  if (w === undefined || !settings || !exMap || !history || !programs || activeProgram === undefined || !templates) return null;
   if (!w || w.deleted)
     return (
       <div className="empty">
@@ -93,9 +95,13 @@ export default function WorkoutScreen({ id }: { id: string }) {
     );
 
   const live = !w.finishedAt;
-  const phase = phaseAt(settings, new Date(w.startedAt)).phase;
-  const m = workoutMetrics(w, exMap);
   const template = templates.find((t) => t.id === w.templateId);
+  const program =
+    programs.find((p) => p.id === (w.programId ?? (template ? programOf(template) : undefined))) ?? activeProgram ?? programs[0];
+  const ps = program ? phaseAt(program, new Date(w.startedAt)) : null;
+  const phase = ps?.phase ?? { id: 'none', name: w.phase ?? '', weeks: null, sets: { mode: 'delta' as const, value: 0 }, weightPct: 100 };
+  const fill = { excludeId: w.id, wave: program?.wave };
+  const m = workoutMetrics(w, exMap);
 
   const update = (fn: (w: Workout) => Workout) => mutateWorkout(w.id, fn);
   const updateEx = (i: number, fn: (we: WorkoutExercise) => WorkoutExercise | WorkoutExercise[]) =>
@@ -154,6 +160,7 @@ export default function WorkoutScreen({ id }: { id: string }) {
             </div>
             <div className="xs faint">
               {live ? fmtDuration(Date.now() - w.startedAt) : `Editing · ${fmtDate(w.startedAt)}`} · {w.phase}
+              {ps && ps.phase.name === w.phase && ps.phase.effort ? ` · ${ps.phase.effort}` : ''}
             </div>
           </div>
           {live ? (
@@ -188,7 +195,8 @@ export default function WorkoutScreen({ id }: { id: string }) {
           const em = exerciseMetrics(w, i, exMap);
           const prev = prevFor(we.exerciseId);
           const complete = we.sets.length > 0 && we.sets.every((s) => s.done);
-          const reps = we.isMax ? 'max' : we.repsMin === we.repsMax ? `${we.repsMax}` : `${we.repsMin}–${we.repsMax}`;
+          const reps = repsLabel(we);
+          const cardio = ex?.unit === 'min';
           return (
             <section key={we.id} className={'ex-card' + (complete && live ? ' complete' : '')}>
               <div className="row" style={{ alignItems: 'flex-start' }}>
@@ -196,9 +204,15 @@ export default function WorkoutScreen({ id }: { id: string }) {
                   <div className="ex-title">{ex?.name ?? 'Unknown exercise'}</div>
                   {we.originalExerciseId && <div className="swapped">↺ instead of {exMap.get(we.originalExerciseId)?.name}</div>}
                   <div className="ex-meta" style={{ marginTop: 2 }}>
-                    {we.sets.length} × {reps}
-                    {ex?.perSide ? ' per side' : ''} · rest {fmtDuration(we.restSec * 1000)}
-                    {prev && (
+                    {cardio ? (
+                      <>Cardio · {we.repsMax} min</>
+                    ) : (
+                      <>
+                        {we.sets.length} × {reps}
+                        {ex?.perSide ? ' per side' : ''} · rest {fmtDuration(we.restSec * 1000)}
+                      </>
+                    )}
+                    {prev && !cardio && (
                       <>
                         {' '}
                         · last {fmtDate(prev.workout.startedAt)}: {prev.sets.map((s) => `${num(s.weight)}×${s.reps}`).slice(0, 3).join(', ')}
@@ -220,30 +234,49 @@ export default function WorkoutScreen({ id }: { id: string }) {
                 {we.sets.map((s, j) => (
                   <div key={s.id} className={'set-row' + (s.done ? ' done' : '')}>
                     <span className="idx">{j + 1}</span>
-                    <Stepper
-                      label={`Set ${j + 1} weight`}
-                      value={s.weight}
-                      step={ex?.step ?? 2.5}
-                      unit={ex?.tonnage === 'bodyweight' ? '+kg' : 'kg'}
-                      onChange={(v) =>
-                        updateEx(i, (we) => {
-                          we.sets[j] = { ...we.sets[j], weight: v, touched: true };
-                          // Editing a done set re-feeds the untouched pending sets below it.
-                          return we.sets[j].done ? propagate(we, j) : we;
-                        })
-                      }
-                    />
-                    <Stepper
-                      label={`Set ${j + 1} reps`}
-                      value={s.reps}
-                      step={1}
-                      onChange={(v) =>
-                        updateEx(i, (we) => {
-                          we.sets[j] = { ...we.sets[j], reps: Math.round(v), touched: true };
-                          return we;
-                        })
-                      }
-                    />
+                    {cardio ? (
+                      <div style={{ gridColumn: '2 / 4' }}>
+                        <Stepper
+                          label={`Set ${j + 1} minutes`}
+                          value={s.reps}
+                          step={1}
+                          unit="min"
+                          onChange={(v) =>
+                            updateEx(i, (we) => {
+                              we.sets[j] = { ...we.sets[j], reps: Math.round(v), touched: true };
+                              return we;
+                            })
+                          }
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <Stepper
+                          label={`Set ${j + 1} weight`}
+                          value={s.weight}
+                          step={ex?.step ?? 2.5}
+                          unit={ex?.tonnage === 'bodyweight' ? '+kg' : 'kg'}
+                          onChange={(v) =>
+                            updateEx(i, (we) => {
+                              we.sets[j] = { ...we.sets[j], weight: v, touched: true };
+                              // Editing a done set re-feeds the untouched pending sets below it.
+                              return we.sets[j].done ? propagate(we, j) : we;
+                            })
+                          }
+                        />
+                        <Stepper
+                          label={`Set ${j + 1} reps`}
+                          value={s.reps}
+                          step={1}
+                          onChange={(v) =>
+                            updateEx(i, (we) => {
+                              we.sets[j] = { ...we.sets[j], reps: Math.round(v), touched: true };
+                              return we;
+                            })
+                          }
+                        />
+                      </>
+                    )}
                     <button className={'check' + (s.done ? ' on' : '')} aria-label={s.done ? `Undo set ${j + 1}` : `Complete set ${j + 1}`} aria-pressed={s.done} onClick={() => toggleSet(i, j)}>
                       <Icon name="check" />
                     </button>
@@ -319,11 +352,11 @@ export default function WorkoutScreen({ id }: { id: string }) {
           onClose={() => setPicker(null)}
           onPick={(ex: Exercise) => {
             if (picker.mode === 'swap') {
-              updateEx(picker.idx, (we) => swapExercise(we, ex, history, phase, w.id));
+              updateEx(picker.idx, (we) => swapExercise(we, ex, history, phase, fill));
               toast(`Switched to ${ex.name}`);
             } else {
               const sets = Math.max(1, w.exercises[w.exercises.length - 1]?.sets.length ?? 3);
-              update((x) => ({ ...x, exercises: [...x.exercises, newWorkoutExercise(ex, sets, history, phase, w.id)] }));
+              update((x) => ({ ...x, exercises: [...x.exercises, newWorkoutExercise(ex, sets, history, phase, fill)] }));
             }
             setPicker(null);
           }}

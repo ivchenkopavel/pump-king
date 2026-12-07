@@ -17,7 +17,11 @@ function download(blob: Blob, name: string) {
 /** Excel workbook: Workouts, Sets, Weeks, Exercises. SheetJS is lazy-loaded (offline-cached). */
 export async function exportXlsx() {
   const XLSX = await import('xlsx');
-  const [exAll, wAll] = await Promise.all([db.exercises.toArray(), db.workouts.toArray()]);
+  const [exAll, wAll, progs, tpls] = await Promise.all([db.exercises.toArray(), db.workouts.toArray(), db.programs.toArray(), db.templates.toArray()]);
+  const progName = new Map(progs.map((p) => [p.id, p.name]));
+  const tplProg = new Map(tpls.map((t) => [t.id, t.programId ?? 'goncharov']));
+  const programOfWorkout = (w: (typeof wAll)[number]) =>
+    progName.get(w.programId ?? (w.templateId ? tplProg.get(w.templateId) ?? '' : '')) ?? '';
   const exMap = new Map(exAll.map((e) => [e.id, e]));
   const workouts = wAll.filter((w) => !w.deleted && w.finishedAt).sort((a, b) => a.startedAt - b.startedAt);
   const name = (id: string) => exMap.get(id)?.name ?? id;
@@ -26,6 +30,7 @@ export async function exportXlsx() {
     const m = workoutMetrics(w, exMap);
     return {
       Date: isoDate(w.startedAt),
+      Program: programOfWorkout(w),
       Workout: w.name,
       Phase: w.phase ?? '',
       'Cycle week': w.cycleWeek ?? '',
@@ -85,7 +90,7 @@ export async function exportXlsx() {
     ws['!cols'] = widths.map((wch) => ({ wch }));
     XLSX.utils.book_append_sheet(wb, ws, title);
   };
-  add(summary, 'Workouts', [11, 32, 16, 10, 8, 8, 7, 8, 7, 6, 13, 30]);
+  add(summary, 'Workouts', [11, 24, 32, 16, 10, 8, 8, 7, 8, 7, 6, 13, 30]);
   add(sets, 'Sets', [11, 32, 34, 24, 5, 10, 6, 8, 9, 11, 10]);
   add(weeks, 'Weeks', [11, 9, 8, 8, 7, 8, 7]);
   add(exercises, 'Exercises', [34, 11, 8, 50]);
